@@ -24,6 +24,112 @@ from google.oauth2 import service_account
 from .memory_adapter import GoogleMemoryAdapter
 
 
+class _GoogleStreamState:
+    """Accumulates content and reconciles cumulative usage snapshots across a stream.
+
+    Google GenAI ``usage_metadata`` fields are request-level totals rather than
+    per-chunk deltas. Each field therefore keeps the last non-``None`` snapshot
+    value observed on the stream instead of summing across frames.
+    """
+
+    def __init__(self, client: "GoogleClient", tool_map: dict[str, Tool]):
+        self._client = client
+        self._tool_map = tool_map
+        self._message_parts: list[str] = []
+        self._thought_text = ""
+        self._function_call_blocks: list[FunctionCallBlock] = []
+        self._stop_reason: str | None = ""
+        self._prompt_tokens: int | None = None
+        self._completion_tokens: int | None = None
+        self._cached_tokens: int | None = None
+        self._thinking_tokens: int | None = None
+
+    def record_usage(self, usage_metadata: Any | None) -> None:
+        if usage_metadata is None:
+            return
+
+        prompt = getattr(usage_metadata, "prompt_token_count", None)
+        if prompt is not None:
+            self._prompt_tokens = prompt
+
+        completion = getattr(usage_metadata, "candidates_token_count", None)
+        if completion is None:
+            completion = getattr(usage_metadata, "response_token_count", None)
+        if completion is not None:
+            self._completion_tokens = completion
+
+        cached = getattr(usage_metadata, "cached_content_token_count", None)
+        if cached is not None:
+            self._cached_tokens = cached
+
+        thinking = getattr(usage_metadata, "thoughts_token_count", None)
+        if thinking is not None:
+            self._thinking_tokens = thinking
+
+    def usage(self) -> TokenUsage:
+        return TokenUsage(
+            prompt_tokens=self._prompt_tokens or 0,
+            completion_tokens=self._completion_tokens or 0,
+            cached_tokens=self._cached_tokens or 0,
+            thinking_tokens=self._thinking_tokens or 0,
+        )
+
+    def consume(self, chunk: Any) -> ClientResponse | None:
+        usage_metadata = getattr(chunk, "usage_metadata", None)
+        self.record_usage(usage_metadata)
+
+        candidates = getattr(chunk, "candidates", None)
+        if not candidates:
+            if usage_metadata is not None:
+                return None
+            raise ValueError("No candidates in response")
+
+        candidate = candidates[0]
+        finish_reason = candidate.finish_reason
+        if finish_reason is not None:
+            self._stop_reason = finish_reason.value.lower()
+        elif self._stop_reason == "":
+            self._stop_reason = None
+
+        candidate_content = candidate.content
+        if not candidate_content or not candidate_content.parts:
+            chunk_text = getattr(chunk, "text", None)
+            if chunk_text:
+                self._message_parts.append(chunk_text)
+                return ClientResponse(
+                    content=[],
+                    delta=chunk_text,
+                    stop_reason=self._stop_reason,
+                )
+            return None
+
+        text_delta, self._thought_text = self._client._consume_stream_parts(
+            candidate_content.parts,
+            tool_map=self._tool_map,
+            thought_text=self._thought_text,
+            function_call_blocks=self._function_call_blocks,
+        )
+        if text_delta:
+            self._message_parts.append(text_delta)
+            return ClientResponse(
+                content=[],
+                delta=text_delta,
+                stop_reason=self._stop_reason,
+            )
+        return None
+
+    def finish(self) -> ClientResponse:
+        return ClientResponse(
+            content=self._client._build_stream_final_content(
+                thought_text=self._thought_text,
+                message_text="".join(self._message_parts),
+                function_call_blocks=self._function_call_blocks,
+            ),
+            stop_reason=self._stop_reason,
+            usage=self.usage(),
+        )
+
+
 class GoogleClient(Client):
     """A client for interacting with Google's Generative AI APIs.
 
@@ -189,13 +295,13 @@ class GoogleClient(Client):
         if not usage_metadata:
             return TokenUsage()
 
+        candidates_tokens = getattr(usage_metadata, "candidates_token_count", None)
+        if candidates_tokens is None:
+            candidates_tokens = getattr(usage_metadata, "response_token_count", None)
+
         return TokenUsage(
             prompt_tokens=getattr(usage_metadata, "prompt_token_count", 0) or 0,
-            completion_tokens=(
-                getattr(usage_metadata, "candidates_token_count", None)
-                or getattr(usage_metadata, "response_token_count", 0)
-                or 0
-            ),
+            completion_tokens=candidates_tokens or 0,
             cached_tokens=getattr(usage_metadata, "cached_content_token_count", 0) or 0,
             thinking_tokens=getattr(usage_metadata, "thoughts_token_count", 0) or 0,
         )
@@ -370,6 +476,9 @@ class GoogleClient(Client):
         content.extend(function_call_blocks)
         return content
 
+    def _new_stream_state(self, tool_map: dict[str, Tool]) -> "_GoogleStreamState":
+        return _GoogleStreamState(client=self, tool_map=tool_map)
+
     def _stream_invoke(
         self,
         input: str,
@@ -399,64 +508,17 @@ class GoogleClient(Client):
             **kwargs,
         )
 
-        message_text = ""
-        stop_reason = ""
-        thought_text = ""
-        function_call_blocks: list[FunctionCallBlock] = []
-        usage = TokenUsage()
+        state = self._new_stream_state(tool_map)
 
         for chunk in self.client.models.generate_content_stream(
             model=self.model_name,
             contents=contents,  # type: ignore
             config=config,
         ):
-            usage_metadata = getattr(chunk, "usage_metadata", None)
-            usage += self._token_usage_from_metadata(usage_metadata)
-            if not chunk.candidates:
-                raise ValueError("No candidates in response")
-
-            finish_reason = chunk.candidates[0].finish_reason
-            stop_reason = (
-                finish_reason.value.lower()
-                if finish_reason is not None
-                else finish_reason
-            )
-
-            if not chunk.candidates[0].content:
-                raise ValueError("No content in response")
-
-            if not chunk.candidates[0].content.parts:
-                if chunk.text:
-                    yield ClientResponse(
-                        content=[],
-                        delta=chunk.text,
-                        stop_reason=stop_reason,
-                        usage=usage,
-                    )
-                continue
-
-            text_delta, thought_text = self._consume_stream_parts(
-                chunk.candidates[0].content.parts,
-                tool_map=tool_map,
-                thought_text=thought_text,
-                function_call_blocks=function_call_blocks,
-            )
-            if text_delta:
-                message_text += text_delta
-                yield ClientResponse(
-                    content=[],
-                    delta=text_delta,
-                    stop_reason=stop_reason,
-                )
-        yield ClientResponse(
-            content=self._build_stream_final_content(
-                thought_text=thought_text,
-                message_text=message_text,
-                function_call_blocks=function_call_blocks,
-            ),
-            stop_reason=stop_reason,
-            usage=usage,
-        )
+            delta_response = state.consume(chunk)
+            if delta_response is not None:
+                yield delta_response
+        yield state.finish()
 
     async def _a_stream_invoke(
         self,
@@ -487,62 +549,16 @@ class GoogleClient(Client):
             **kwargs,
         )
 
-        usage = TokenUsage()
-        message_text = ""
-        stop_reason = ""
-        thought_text = ""
-        function_call_blocks: list[FunctionCallBlock] = []
+        state = self._new_stream_state(tool_map)
         async for chunk in await self.client.aio.models.generate_content_stream(
             model=self.model_name,
             contents=contents,  # type: ignore
             config=config,
         ):  # type: ignore
-            usage_metadata = getattr(chunk, "usage_metadata", None)
-            usage += self._token_usage_from_metadata(usage_metadata)
-
-            if not chunk.candidates:
-                raise ValueError("No candidates in response")
-
-            finish_reason = chunk.candidates[0].finish_reason
-            stop_reason = (
-                finish_reason.value.lower()
-                if finish_reason is not None
-                else finish_reason
-            )
-
-            # Handle the case where the response has no parts
-            candidate_content = chunk.candidates[0].content
-            if not candidate_content or not candidate_content.parts:
-                if chunk.text:
-                    yield ClientResponse(
-                        content=[],
-                        delta=chunk.text,
-                        stop_reason=stop_reason,
-                    )
-                continue
-
-            text_delta, thought_text = self._consume_stream_parts(
-                candidate_content.parts,
-                tool_map=tool_map,
-                thought_text=thought_text,
-                function_call_blocks=function_call_blocks,
-            )
-            if text_delta:
-                message_text += text_delta
-                yield ClientResponse(
-                    content=[],
-                    delta=text_delta,
-                    stop_reason=stop_reason,
-                )
-        yield ClientResponse(
-            content=self._build_stream_final_content(
-                thought_text=thought_text,
-                message_text=message_text,
-                function_call_blocks=function_call_blocks,
-            ),
-            stop_reason=stop_reason,
-            usage=usage,
-        )
+            delta_response = state.consume(chunk)
+            if delta_response is not None:
+                yield delta_response
+        yield state.finish()
 
     def _structured_response(
         self,
