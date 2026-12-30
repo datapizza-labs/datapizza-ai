@@ -474,3 +474,16 @@ class TestEdgeCases:
         exporter.shutdown()  # Should not raise exception
 
         assert exporter._stopped is True
+
+
+def test_finished_spans_returns_copies():
+    exporter = InMemoryTraceExporter()
+    span = Mock()
+    span.get_span_context.return_value.trace_id = 123
+    exporter.export([span])
+    spans = exporter.get_finished_spans()
+    spans[123].clear()
+    assert len(exporter.get_finished_spans()[123]) == 1
+    by_id = exporter.get_finished_spans_by_trace_id(123)
+    by_id.clear()
+    assert len(exporter.get_finished_spans_by_trace_id(123)) == 1
