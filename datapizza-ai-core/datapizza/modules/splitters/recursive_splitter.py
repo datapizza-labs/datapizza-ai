@@ -55,14 +55,23 @@ class RecursiveSplitter(Splitter):
         result = []
         list_nodes = []
         current_length = 0
+        # Number of nodes at the start of list_nodes that are only overlap,
+        # already sent in the previous chunk.
+        overlap_count = 0
 
         while all_leaves:
             current_node = all_leaves.pop(0)
             node_content_length = len(current_node.content)
+            # _nodes_to_chunk joins nodes with a space, so count it too
+            separator_length = 1 if list_nodes else 0
 
             # If adding this node would exceed max_char, create a chunk from collected nodes
-            if current_length + node_content_length > self.max_char and list_nodes:
+            if (
+                current_length + separator_length + node_content_length > self.max_char
+                and len(list_nodes) > overlap_count
+            ):
                 result.append(self._nodes_to_chunk(list_nodes))
+
                 # Handle overlap if specified
                 if self.overlap > 0:
                     # Keep some nodes for overlap in the next chunk
@@ -70,6 +79,8 @@ class RecursiveSplitter(Splitter):
                     overlap_nodes = []
                     for i in range(len(list_nodes) - 1, -1, -1):
                         node_len = len(list_nodes[i].content)
+                        if overlap_nodes:
+                            node_len += 1
                         if overlap_size + node_len <= self.overlap:
                             overlap_nodes.insert(0, list_nodes[i])
                             overlap_size += node_len
@@ -80,20 +91,32 @@ class RecursiveSplitter(Splitter):
                 else:
                     list_nodes = []
                     current_length = 0
+                overlap_count = len(list_nodes)
+
+            # Drop overlap nodes that would not fit together with the current node
+            while (
+                list_nodes and current_length + 1 + node_content_length > self.max_char
+            ):
+                if overlap_count == 0:
+                    break
+                removed = list_nodes.pop(0)
+                overlap_count -= 1
+                current_length -= len(removed.content) + (1 if list_nodes else 0)
 
             # If the node itself is too large, create a chunk just for it
             if node_content_length > self.max_char:
-                if list_nodes:
+                if len(list_nodes) > overlap_count:
                     result.append(self._nodes_to_chunk(list_nodes))
-                    list_nodes = []
-                    current_length = 0
+                list_nodes = []
+                current_length = 0
+                overlap_count = 0
                 result.append(self._nodes_to_chunk([current_node]))
             else:
+                current_length += (1 if list_nodes else 0) + node_content_length
                 list_nodes.append(current_node)
-                current_length += node_content_length
 
         # Don't forget remaining nodes
-        if list_nodes:
+        if len(list_nodes) > overlap_count:
             result.append(self._nodes_to_chunk(list_nodes))
 
         return result
